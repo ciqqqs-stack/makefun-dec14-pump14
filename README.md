@@ -24,16 +24,25 @@ the reserve has already run up flips that asymmetry. The bot therefore:
   of net inflow in the last ~120 slots, price lifted off launch but
   under 2.1× it and still within 18% of its peak, and a creator who has
   not sold.
-- **Sizes by quality, builds in few slices**: 0.10–0.26 SOL targets
-  scaled by an entry score and by equity drawdown, accumulated in at
-  most 5 buys (each capped by the harness at 1% of real reserve) and
-  only while price stays within +15% of the first fill. Fewer, larger
+- **Sizes by risk-adjusted quality, builds in few slices**: 0.10–0.26 SOL
+  targets scaled by an entry-quality score and by equity drawdown,
+  accumulated in at most 5 buys (each capped by the harness at 1% of real
+  reserve) and only while price stays within +15% of the first fill. The
+  quality score weights flow share and buyer breadth most, then reserve
+  depth, net-inflow strength, whale cleanliness (distance from the 45%
+  single-buyer cap) and price extension (distance from the 2.1× chase
+  ceiling) — so a fragile entry that merely passes the filters is bought
+  smaller rather than skipped or bought at full size. Fewer, larger
   slices keep the fixed per-order fee from bleeding the edge.
 - **Exits protect the qualifying bar**: creator sell means immediate
   exit; −25% hard stop; flow-reversal, stagnation and dead-coin exits
   recycle capital; half the position is banked near +90% and the rest
-  rides a trailing exit (arms at +50%, triggers on a 26% give-back) so
-  the occasional runner pays for the bounded losses.
+  rides a graduated trailing exit (arms at +50%, triggers on a 26%
+  give-back, tightening to 23% after a +100% peak and 20% after +150%)
+  so the occasional runner pays for the bounded losses. A profit lock
+  covers the band below the trailing arm: a position that peaked at
+  +35% or better but faded back to +8% is sold rather than round-tripped
+  to the hard stop.
 - **Portfolio guardrails**: at most 5 concurrent positions, entries halt
   8% under starting capital, the last 0.5 SOL is never spent, no fresh
   risk in the final half hour, and the bot flattens itself before the

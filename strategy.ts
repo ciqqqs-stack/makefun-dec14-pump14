@@ -95,6 +95,118 @@ const DRAWDOWN_BANDS: ReadonlyArray<readonly [number, number]> = [
   [0.015, 0.85],
 ];
 
+// ---- risk-adjusted sizing & profit locking -----------------------------------
+// Revision: the first version sized purely on flow share, buyer breadth and
+// reserve depth, and let a position that had been up +35-49% round-trip all
+// the way back through breakeven because the trailing exit only arms at
+// +50%. Two gaps followed from that. (1) An entry could score well while
+// being fragile: one buyer near the 45% whale cap, barely the minimum net
+// inflow, or a price already stretched toward the 2.1x chase ceiling — all
+// raise the chance that the exit, not the entry, decides the result, so
+// they should shrink the stake rather than merely pass/fail a filter.
+// (2) Winners between the stagnation gain (+22%) and the trail arm (+50%)
+// had no protection at all. The helpers below close both gaps without
+// changing any entry filter: the same coins are bought, marginal ones are
+// simply bought smaller, and a proven gain is locked before it evaporates.
+const PROFIT_LOCK_ARM_MULT = 1.35; // peak gain that earns downside protection
+const PROFIT_LOCK_FLOOR_MULT = 1.08; // …exit if it fades back to +8%
+const RUNNER_PEAK_MULT = 2.5; // peak beyond which give-back tolerance shrinks
+const RUNNER_TRAIL_KEEP = 0.8; // 20% give-back (vs 26%) once up +150%
+const MID_PEAK_MULT = 2.0;
+const MID_TRAIL_KEEP = 0.77; // 23% give-back once up +100%
+// Net inflow (SOL, short window) at which the inflow term saturates: the
+// 0.25 SOL filter minimum is evidence of life, ~1.2 SOL is evidence of a
+// crowd, and beyond that extra inflow says little about the next minutes.
+const INFLOW_SATURATION_SOL = 1.2;
+
+function clamp01(x: number): number {
+  return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+interface EntryQualityInput {
+  shortShare: number; // buy share of recent flow, 0..1
+  buyers: number; // distinct buyers seen so far
+  reserveSol: number; // real quote reserve at entry
+  netInflowSol: number; // buy minus sell SOL, short window
+  whaleShare: number; // largest buyer / total buy volume, 0..1
+  priceMult: number | null; // price vs launch, null when launch unseen
+}
+
+/**
+ * Entry quality in [0,1], used only for sizing (filters decide eligibility).
+ * Flow and breadth keep the largest weights — they were the original signal —
+ * while inflow strength, whale cleanliness and price extension each get a
+ * smaller vote so a fragile-but-passing entry is sized down, not skipped:
+ * skipping would also cost round-trip guardrail progress, whereas a smaller
+ * stake keeps the option on a runner with a bounded loss if it was a mirage.
+ */
+function entryQuality(q: EntryQualityInput): number {
+  const breadth = clamp01(Math.min(q.buyers, 24) / 24);
+  // Depth sweet spot near 3.5 SOL reserve: thinner means the 1% size cap
+  // and fees dominate, deeper means the launch floor is already far below.
+  const depth = 1 - clamp01(Math.abs(q.reserveSol - 3.5) / 3.5);
+  const inflow = clamp01(q.netInflowSol / INFLOW_SATURATION_SOL);
+  // 1 when flow is fully dispersed, 0 at the whale filter cap.
+  const cleanliness = clamp01(1 - q.whaleShare / ENTRY_MAX_WHALE_SHARE);
+  // 1 near the minimum lift, 0 at the chase ceiling; neutral when the
+  // launch price was never observed and extension cannot be judged.
+  const extension =
+    q.priceMult === null
+      ? 0.5
+      : clamp01(
+          1 - (q.priceMult - ENTRY_MIN_PRICE_MULT) / (ENTRY_MAX_PRICE_MULT - ENTRY_MIN_PRICE_MULT),
+        );
+  return (
+    0.3 * clamp01(q.shortShare) +
+    0.2 * breadth +
+    0.14 * depth +
+    0.14 * inflow +
+    0.12 * cleanliness +
+    0.1 * extension
+  );
+}
+
+/** Target stake for a fresh entry, before the harness 1%-of-reserve cap. */
+function targetStakeSol(quality: number, drawdownScale: number): number {
+  const base = TARGET_MIN_SOL + (TARGET_MAX_SOL - TARGET_MIN_SOL) * clamp01(quality);
+  return base * drawdownScale;
+}
+
+/** Stake multiplier for the current equity drawdown (see DRAWDOWN_BANDS). */
+function drawdownStakeScale(drawdown: number): number {
+  for (const [band, scale] of DRAWDOWN_BANDS) {
+    if (drawdown >= band) return scale;
+  }
+  return 1;
+}
+
+/**
+ * Trailing-exit keep ratio by peak multiple. A coin that has already
+ * doubled has both more profit to protect and, on a bonding curve, further
+ * to fall before the launch floor matters, so tolerance tightens in steps
+ * instead of giving back a flat 26% of an ever-larger peak.
+ */
+function trailingKeep(peakMult: number): number {
+  if (peakMult >= RUNNER_PEAK_MULT) return RUNNER_TRAIL_KEEP;
+  if (peakMult >= MID_PEAK_MULT) return MID_TRAIL_KEEP;
+  return TRAIL_KEEP;
+}
+
+/**
+ * Profit lock for the unprotected band below the trailing arm: once a
+ * position has peaked at +35% or better, fading back to +8% means the move
+ * failed — bank the remainder instead of riding it to the -25% stop. Peaks
+ * at or above the trail arm are left to the trailing exit, which triggers
+ * earlier than this floor for any peak above ~1.46x.
+ */
+function profitLockExit(peakMult: number, mult: number): boolean {
+  return (
+    peakMult >= PROFIT_LOCK_ARM_MULT &&
+    peakMult < TRAIL_ARM_MULT &&
+    mult <= PROFIT_LOCK_FLOOR_MULT
+  );
+}
+
 // ---- guardrail pacing ---------------------------------------------------------
 // The harness requires a >=0.01 SOL round trip on at least 20 coins and
 // max drawdown <= 50%. The main sleeve normally clears 20 on its own; the
@@ -324,13 +436,7 @@ export function createStrategy(): Bot {
         equitySol += (Number(holding.token_amount) * priceOf(mint) * (1 - feeRate)) / LAMPORTS;
       }
       const drawdown = capitalSol > 0 ? 1 - equitySol / capitalSol : 0;
-      let stakeScale = 1;
-      for (const [band, scale] of DRAWDOWN_BANDS) {
-        if (drawdown >= band) {
-          stakeScale = scale;
-          break;
-        }
-      }
+      const stakeScale = drawdownStakeScale(drawdown);
       const entriesAllowed = elapsedHours < ENTRY_UNTIL_HOURS && drawdown < DRAWDOWN_HALT;
 
       const orders: OrderInput[] = [];
@@ -364,8 +470,14 @@ export function createStrategy(): Bot {
         else if (m !== undefined && !m.bankedProfit && mult >= TAKE_PROFIT_MULT) {
           sellFraction = TAKE_PROFIT_FRACTION;
           m.bankedProfit = true;
-        } else if (m !== undefined && m.peakMult >= TRAIL_ARM_MULT && mult <= m.peakMult * TRAIL_KEEP)
-          sellAll = true;
+        } else if (
+          m !== undefined &&
+          m.peakMult >= TRAIL_ARM_MULT &&
+          mult <= m.peakMult * trailingKeep(m.peakMult)
+        )
+          sellAll = true; // graduated trail: tighter the higher the peak was
+        else if (m !== undefined && profitLockExit(m.peakMult, mult))
+          sellAll = true; // +35% peak faded to +8%: bank it, don't round-trip
         else if (
           s !== undefined &&
           heldSlots >= 150 &&
@@ -493,12 +605,19 @@ export function createStrategy(): Bot {
             (priceMult >= ENTRY_MIN_PRICE_MULT && priceMult <= ENTRY_MAX_PRICE_MULT));
 
         if (mainOk) {
-          // Score in [0,1]: flow strength, breadth, and depth sweet spot.
-          const breadth = Math.min(s.buyers.size, 24) / 24;
-          const depth = 1 - Math.min(Math.abs(reserve - 3.5) / 3.5, 1);
-          const score = 0.5 * shortShare + 0.3 * breadth + 0.2 * depth;
-          const targetSol =
-            (TARGET_MIN_SOL + (TARGET_MAX_SOL - TARGET_MIN_SOL) * score) * stakeScale;
+          // Risk-adjusted quality in [0,1] (see entryQuality): flow and
+          // breadth still lead, but thin inflow, a near-cap whale or a
+          // stretched price now shrink the stake instead of passing at
+          // full size. Eligibility is unchanged — only sizing moves.
+          const score = entryQuality({
+            shortShare,
+            buyers: s.buyers.size,
+            reserveSol: reserve,
+            netInflowSol: shortFlow.buy - shortFlow.sell,
+            whaleShare: whaleShare(s),
+            priceMult,
+          });
+          const targetSol = targetStakeSol(score, stakeScale);
           candidates.push({
             mint,
             score,
